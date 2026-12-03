@@ -88,6 +88,7 @@ namespace DualSenseBattery
         public static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool ReadFile(IntPtr h, IntPtr buf, int len, IntPtr read, IntPtr ov);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool WriteFile(IntPtr h, byte[] buf, int len, out int written, IntPtr ov);
+        [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "WriteFile")] public static extern bool WriteFileAsync(IntPtr h, IntPtr buf, int len, IntPtr written, IntPtr ov);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetOverlappedResult(IntPtr h, IntPtr ov, out int n, bool wait);
         [DllImport("kernel32.dll")] public static extern bool CancelIoEx(IntPtr h, IntPtr ov);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateEvent(IntPtr sa, bool manual, bool initial, string name);
@@ -228,7 +229,7 @@ namespace DualSenseBattery
 
         public static int AutoOffMinutes { get { return GetInt("AutoOffMinutes", 15); } set { Set("AutoOffMinutes", value, RegistryValueKind.DWord); } }
         public static int Lightbar { get { return Math.Max(0, Math.Min(3, GetInt("Lightbar", 3))); } set { Set("Lightbar", value, RegistryValueKind.DWord); } }
-        public static int TrayStyle { get { return Math.Max(0, Math.Min(2, GetInt("TrayStyle", 0))); } set { Set("TrayStyle", value, RegistryValueKind.DWord); } }
+        public static int TrayStyle { get { return Math.Max(0, Math.Min(2, GetInt("TrayStyle", 2))); } set { Set("TrayStyle", value, RegistryValueKind.DWord); } }
         public static bool HideWhenOff { get { return GetInt("HideWhenOff", 1) != 0; } set { Set("HideWhenOff", value ? 1 : 0, RegistryValueKind.DWord); } }
         public static bool GameOverlay { get { return GetInt("GameOverlay", 1) != 0; } set { Set("GameOverlay", value ? 1 : 0, RegistryValueKind.DWord); } }
 
@@ -268,6 +269,20 @@ namespace DualSenseBattery
 
         public static double MinutesPerStep { get { double d = GetDouble("MinutesPerStep"); return d > 0 ? d : DefaultMinutesPerStep; } }
         public static double ChargeMinutesPerStep { get { double d = GetDouble("ChargeMinutesPerStep"); return d > 0 ? d : DefaultChargeMinutesPerStep; } }
+
+        // Casque : minutes par pourcent (54 h d'autonomie annoncées par SteelSeries, environ 2 h 30 de charge), remplacées par les valeurs apprises
+        public static double HeadsetMinutesPerPercent { get { double d = GetDouble("CasqueMinutesParPourcent"); return d > 0 ? d : 32; } }
+        public static double HeadsetChargeMinutesPerPercent { get { double d = GetDouble("CasqueChargeMinutesParPourcent"); return d > 0 ? d : 1.5; } }
+
+        public static void LearnHeadset(bool charging, double minutesPerPercent)
+        {
+            if (minutesPerPercent < 0.2 || minutesPerPercent > 120) return;
+            string name = charging ? "CasqueChargeMinutesParPourcent" : "CasqueMinutesParPourcent";
+            double old = GetDouble(name);
+            double v = old > 0 ? old * 0.7 + minutesPerPercent * 0.3 : minutesPerPercent;
+            Set(name, v.ToString("0.00", CultureInfo.InvariantCulture), RegistryValueKind.String);
+            Log.Write("Casque, " + (charging ? "charge" : "décharge") + " : " + minutesPerPercent.ToString("0.0") + " min par %, moyenne " + v.ToString("0.0"));
+        }
 
         // Moyenne glissante de la durée d'un palier de 10 % (décharge ou charge)
         public static void LearnStep(bool charging, double minutes)
@@ -374,7 +389,7 @@ namespace DualSenseBattery
         public static string Duration(double minutes)
         {
             if (minutes < 55) return Math.Max(5, (int)Math.Round(minutes / 5) * 5) + " min";
-            int total = (int)Math.Round(minutes / 10) * 10;
+            int total = minutes >= 600 ? (int)Math.Round(minutes / 60) * 60 : (int)Math.Round(minutes / 10) * 10;
             return Hours(total / 60, total % 60, false);
         }
 
@@ -382,7 +397,7 @@ namespace DualSenseBattery
         public static string Short(double minutes)
         {
             if (minutes < 55) return "~" + Math.Max(5, (int)Math.Round(minutes / 5) * 5) + " min";
-            int total = (int)Math.Round(minutes / 30) * 30;
+            int total = minutes >= 600 ? (int)Math.Round(minutes / 60) * 60 : (int)Math.Round(minutes / 30) * 30;
             return "~" + Hours(total / 60, total % 60, true);
         }
 
@@ -485,7 +500,7 @@ namespace DualSenseBattery
 
     // ------------------------------------------------------------------ manettes
 
-    enum Link { None, Bluetooth, Usb }
+    enum Link { None, Bluetooth, Usb, Wireless }
 
     sealed class Pad
     {
@@ -497,11 +512,18 @@ namespace DualSenseBattery
 
     sealed class Battery
     {
-        public int Level;     // 0..10
-        public int Status;    // 0 sur batterie, 1 en charge, 2 chargée, autre = erreur
-        public int Percent { get { return Level >= 10 ? 100 : (Level <= 0 ? 5 : Level * 10); } }
+        public int Level;        // 0..10
+        public int Status;       // 0 sur batterie, 1 en charge, 2 chargée, autre = erreur
+        public int Exact = -1;   // pourcentage exact quand l'appareil le donne (casque), sinon -1
+        public int Percent { get { return Exact >= 0 ? Exact : (Level >= 10 ? 100 : (Level <= 0 ? 5 : Level * 10)); } }
+        public double Fill { get { return Exact >= 0 ? Exact / 100.0 : Level / 10.0; } }
         public bool Charging { get { return Status == 1 || Status == 2; } }
-        public bool Low { get { return Level <= 1 && Status == 0; } }
+        public bool Low { get { return Status == 0 && (Exact >= 0 ? Exact <= 15 : Level <= 1); } }
+
+        public static Battery FromPercent(int percent, int status)
+        {
+            return new Battery { Exact = percent, Level = Math.Min(10, (percent + 5) / 10), Status = status };
+        }
         public string Describe()
         {
             return Status == 1 ? L.T("en charge", "charging") : (Status == 2 ? L.T("chargée", "charged")
@@ -518,13 +540,13 @@ namespace DualSenseBattery
 
         public static Guid HidGuid { get { Guid g; Native.HidD_GetHidGuid(out g); return g; } }
 
-        // Toutes les manettes connectées (une seule entrée par manette, Bluetooth prioritaire)
-        public static List<Pad> FindAll()
+        // Chemins de toutes les interfaces HID présentes, avec l'instance du périphérique
+        public static List<KeyValuePair<string, uint>> HidPaths()
         {
-            List<Pad> bt = new List<Pad>(), usb = new List<Pad>();
+            List<KeyValuePair<string, uint>> res = new List<KeyValuePair<string, uint>>();
             Guid g = HidGuid;
             IntPtr set = Native.SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, Native.DIGCF_PRESENT | Native.DIGCF_DEVICEINTERFACE);
-            if (set == IntPtr.Zero || set == Native.INVALID) return bt;
+            if (set == IntPtr.Zero || set == Native.INVALID) return res;
             try
             {
                 for (uint i = 0; ; i++)
@@ -543,14 +565,24 @@ namespace DualSenseBattery
                         Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
                         if (!Native.SetupDiGetDeviceInterfaceDetail(set, ref d, buf, required, out required, ref info)) continue;
                         string path = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + 4));
-                        if (path == null) continue;
-                        if (BtRx.IsMatch(path)) bt.Add(new Pad { Path = path, Link = Link.Bluetooth, DevInst = info.DevInst });
-                        else if (UsbRx.IsMatch(path)) usb.Add(new Pad { Path = path, Link = Link.Usb, DevInst = info.DevInst });
+                        if (path != null) res.Add(new KeyValuePair<string, uint>(path, info.DevInst));
                     }
                     finally { Marshal.FreeHGlobal(buf); }
                 }
             }
             finally { Native.SetupDiDestroyDeviceInfoList(set); }
+            return res;
+        }
+
+        // Toutes les manettes connectées (une seule entrée par manette, Bluetooth prioritaire)
+        public static List<Pad> FindAll()
+        {
+            List<Pad> bt = new List<Pad>(), usb = new List<Pad>();
+            foreach (KeyValuePair<string, uint> kv in HidPaths())
+            {
+                if (BtRx.IsMatch(kv.Key)) bt.Add(new Pad { Path = kv.Key, Link = Link.Bluetooth, DevInst = kv.Value });
+                else if (UsbRx.IsMatch(kv.Key)) usb.Add(new Pad { Path = kv.Key, Link = Link.Usb, DevInst = kv.Value });
+            }
 
             List<Pad> all = new List<Pad>();
             foreach (Pad p in bt) { p.Key = KeyOf(p); all.Add(p); }
@@ -633,13 +665,21 @@ namespace DualSenseBattery
         // Longueurs des rapports HID (entrée, fonctionnalité, sortie)
         public static void Caps(IntPtr h, out int input, out int feature, out int output)
         {
+            ushort page;
+            Caps(h, out input, out feature, out output, out page);
+        }
+
+        // Idem, avec la page d'usage de l'interface (0xFFC0 = canal de commande des casques SteelSeries)
+        public static void Caps(IntPtr h, out int input, out int feature, out int output, out ushort page)
+        {
             input = feature = output = 0;
+            page = 0;
             IntPtr pp;
             if (!Native.HidD_GetPreparsedData(h, out pp)) return;
             try
             {
                 short[] c = new short[64];
-                if (Native.HidP_GetCaps(pp, c) == 0x00110000) { input = c[2]; output = c[3]; feature = c[4]; }
+                if (Native.HidP_GetCaps(pp, c) == 0x00110000) { page = (ushort)c[1]; input = c[2]; output = c[3]; feature = c[4]; }
             }
             finally { Native.HidD_FreePreparsedData(pp); }
         }
@@ -675,6 +715,210 @@ namespace DualSenseBattery
                 return false;
             }
             finally { Native.CloseHandle(h); }
+        }
+    }
+
+    // ------------------------------------------------------------------ casques SteelSeries Arctis Nova 7
+
+    sealed class Headset
+    {
+        public string Path, Model, Key;
+        public ushort Pid;
+        public bool Discrete;   // premiers modèles : niveau 0..4 au lieu d'un pourcentage
+    }
+
+    sealed class HeadsetState
+    {
+        public bool Online;     // casque allumé
+        public int Percent;     // dernier niveau donné par le dongle (il le garde quand le casque est éteint)
+        public bool Charging;
+    }
+
+    // Protocole repris de HeadsetControl (github.com/Sapd/HeadsetControl, lib/devices/steelseries_arctis_nova_7*.hpp),
+    // vérifié sur un Nova 7 Gen 2 : sur l'interface de commande du dongle (page d'usage 0xFFC0), on écrit { 0x00, 0xB0 }
+    // et il répond 00 B0 <lien> <niveau> <état> … — lien 3 = casque relié, 2 = non ; état 0 = éteint, 1 ou 2 = en charge,
+    // 3 = sur batterie. SteelSeries GG interroge le même canal : ses réponses nous parviennent aussi, ce qui ne gêne pas.
+    static class Arctis
+    {
+        static readonly Regex PidRx = new Regex(@"vid_1038&pid_([0-9a-f]{4})", RegexOptions.IgnoreCase);
+        static readonly ushort[] DiscretePids = { 0x2202, 0x2206, 0x220a, 0x223a, 0x227a, 0x22a4 };
+        static readonly ushort[] PercentPids = { 0x227e, 0x22a1, 0x2258, 0x229e, 0x22ad, 0x22a9, 0x22a5, 0x22a7, 0x2298 };
+
+        static string ModelOf(ushort pid)
+        {
+            if (pid == 0x227e) return "Arctis Nova 7 Gen 2";
+            if (pid == 0x220a || pid == 0x22a7 || pid == 0x2298) return "Arctis Nova 7P";
+            return "Arctis Nova 7";
+        }
+
+        public static Headset Find()
+        {
+            foreach (KeyValuePair<string, uint> kv in DualSense.HidPaths())
+            {
+                Match m = PidRx.Match(kv.Key);
+                if (!m.Success) continue;
+                ushort pid = Convert.ToUInt16(m.Groups[1].Value, 16);
+                bool discrete = Array.IndexOf(DiscretePids, pid) >= 0;
+                if (!discrete && Array.IndexOf(PercentPids, pid) < 0) continue;
+                IntPtr h = Native.CreateFile(kv.Key, 0, Native.FILE_SHARE_RW, IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
+                if (h == Native.INVALID) continue;
+                int inLen, featLen, outLen;
+                ushort page;
+                try { DualSense.Caps(h, out inLen, out featLen, out outLen, out page); }
+                finally { Native.CloseHandle(h); }
+                if (page != 0xFFC0 || outLen < 2) continue;
+                return new Headset { Path = kv.Key, Pid = pid, Discrete = discrete, Model = ModelOf(pid), Key = "ARCTIS-" + pid.ToString("X4") };
+            }
+            return null;
+        }
+    }
+
+    // Lit l'état du casque : une demande toutes les 10 s, plus toutes les réponses 0xB0 qui passent (dont celles demandées par GG)
+    sealed class HeadsetReader
+    {
+        public readonly Headset Headset;
+        public readonly DateTime StartedUtc = DateTime.UtcNow;
+        public Action<HeadsetState> Changed;   // appelé depuis le thread de lecture
+        public Action Stopped;                 // idem
+
+        volatile bool _stop, _dead;
+        IntPtr _h = Native.INVALID;
+
+        public HeadsetReader(Headset h) { Headset = h; }
+        public bool Dead { get { return _dead; } }
+
+        public void Start()
+        {
+            Thread t = new Thread(Run);
+            t.IsBackground = true;
+            t.Name = "Lecture casque";
+            t.Start();
+        }
+
+        public void Stop()
+        {
+            _stop = true;
+            IntPtr h = _h;
+            if (h != Native.INVALID) Native.CancelIoEx(h, IntPtr.Zero);
+        }
+
+        static IntPtr NewOverlapped(IntPtr ev, IntPtr mem)
+        {
+            Native.ResetEvent(ev);
+            NativeOverlapped o = new NativeOverlapped();
+            o.EventHandle = ev;
+            Marshal.StructureToPtr(o, mem, false);
+            return mem;
+        }
+
+        // Demande d'état (écriture asynchrone, attendue au plus 1 s)
+        static bool Ask(IntPtr h, IntPtr data, int len, IntPtr ev, IntPtr ov)
+        {
+            int n;
+            NewOverlapped(ev, ov);
+            if (Native.WriteFileAsync(h, data, len, IntPtr.Zero, ov)) return true;
+            if (Marshal.GetLastWin32Error() != 997) return false;
+            if (Native.WaitForSingleObject(ev, 1000) != 0) { Native.CancelIoEx(h, ov); Native.GetOverlappedResult(h, ov, out n, true); return true; }
+            return Native.GetOverlappedResult(h, ov, out n, false);
+        }
+
+        void Run()
+        {
+            IntPtr h = Native.INVALID, ev = IntPtr.Zero, wev = IntPtr.Zero, ov = IntPtr.Zero, wov = IntPtr.Zero, buf = IntPtr.Zero;
+            GCHandle pin = new GCHandle();
+            try
+            {
+                h = Native.CreateFile(Headset.Path, Native.GENERIC_READ | Native.GENERIC_WRITE, Native.FILE_SHARE_RW, IntPtr.Zero, Native.OPEN_EXISTING, Native.FILE_FLAG_OVERLAPPED, IntPtr.Zero);
+                if (h == Native.INVALID) { Log.Write(Headset.Model + " : ouverture impossible (erreur " + Marshal.GetLastWin32Error() + ")"); return; }
+                _h = h;
+                if (_stop) return;
+                int inLen, featLen, outLen;
+                DualSense.Caps(h, out inLen, out featLen, out outLen);
+                if (inLen < 5) inLen = 65;
+                if (outLen < 2) outLen = 65;
+                Log.Write(Headset.Model + " : dongle trouvé");
+
+                ev = Native.CreateEvent(IntPtr.Zero, true, false, null);
+                wev = Native.CreateEvent(IntPtr.Zero, true, false, null);
+                int ovSize = Marshal.SizeOf(typeof(NativeOverlapped));
+                ov = Marshal.AllocHGlobal(ovSize);
+                wov = Marshal.AllocHGlobal(ovSize);
+                buf = Marshal.AllocHGlobal(inLen);
+                byte[] request = new byte[outLen];
+                request[1] = 0xB0;
+                pin = GCHandle.Alloc(request, GCHandleType.Pinned);
+                byte[] data = new byte[inLen];
+                DateTime nextAsk = DateTime.MinValue;
+                HeadsetState shown = null;
+                int pendPct = -1, pendCount = 0;
+
+                while (!_stop)
+                {
+                    if (DateTime.UtcNow >= nextAsk)
+                    {
+                        nextAsk = DateTime.UtcNow.AddSeconds(10);
+                        if (!Ask(h, pin.AddrOfPinnedObject(), outLen, wev, wov))
+                        {
+                            if (!_stop) Log.Write(Headset.Model + " : demande refusée (erreur " + Marshal.GetLastWin32Error() + ")");
+                            break;
+                        }
+                    }
+                    int n;
+                    NewOverlapped(ev, ov);
+                    if (!Native.ReadFile(h, buf, inLen, IntPtr.Zero, ov))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err != 997) { if (!_stop) Log.Write(Headset.Model + " : lecture interrompue (erreur " + err + ")"); break; }
+                        if (Native.WaitForSingleObject(ev, 1000) != 0)
+                        {
+                            Native.CancelIoEx(h, ov);
+                            Native.GetOverlappedResult(h, ov, out n, true);
+                            continue;
+                        }
+                    }
+                    if (!Native.GetOverlappedResult(h, ov, out n, false))
+                    {
+                        if (!_stop) Log.Write(Headset.Model + " : lecture interrompue (erreur " + Marshal.GetLastWin32Error() + ")");
+                        break;
+                    }
+                    if (n < 5) continue;
+                    Marshal.Copy(buf, data, 0, Math.Min(n, inLen));
+                    if (data[1] != 0xB0) continue;   // autres réponses (demandées par GG)
+
+                    int raw = data[3], st = data[4];
+                    HeadsetState s = new HeadsetState
+                    {
+                        Online = st != 0,
+                        Charging = st == 1 || st == 2,
+                        Percent = Headset.Discrete ? Math.Min(raw, 4) * 25 : Math.Min(raw, 100)
+                    };
+                    // anti-scintillement : un nouveau niveau doit être lu deux fois de suite ; allumé/éteint/en charge passe tout de suite
+                    bool stateChanged = shown == null || s.Online != shown.Online || s.Charging != shown.Charging;
+                    if (!stateChanged)
+                    {
+                        if (s.Percent == shown.Percent) { pendCount = 0; continue; }
+                        if (s.Percent == pendPct) pendCount++; else { pendPct = s.Percent; pendCount = 1; }
+                        if (pendCount < 2) continue;
+                    }
+                    pendCount = 0;
+                    shown = s;
+                    if (Changed != null) Changed(s);
+                }
+            }
+            catch (Exception e) { Log.Write("Erreur de lecture du casque : " + e.Message); }
+            finally
+            {
+                _h = Native.INVALID;
+                if (h != Native.INVALID) Native.CloseHandle(h);
+                if (pin.IsAllocated) pin.Free();
+                if (ev != IntPtr.Zero) Native.CloseHandle(ev);
+                if (wev != IntPtr.Zero) Native.CloseHandle(wev);
+                if (ov != IntPtr.Zero) Marshal.FreeHGlobal(ov);
+                if (wov != IntPtr.Zero) Marshal.FreeHGlobal(wov);
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+                _dead = true;
+                if (!_stop && Stopped != null) Stopped();
+            }
         }
     }
 
@@ -1121,25 +1365,12 @@ namespace DualSenseBattery
                 }
             }
             catch { }
-            t.Accent = t.Light ? SD.Color.FromArgb(0, 95, 184) : SD.Color.FromArgb(96, 205, 255);
-            try
-            {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"))
-                {
-                    byte[] p = k == null ? null : k.GetValue("AccentPalette") as byte[];
-                    if (p != null && p.Length >= 32)
-                    {
-                        int i = t.Light ? 4 * 4 : 1 * 4;
-                        t.Accent = SD.Color.FromArgb(p[i], p[i + 1], p[i + 2]);
-                    }
-                }
-            }
-            catch { }
+            t.Accent = t.Foreground;   // sobre : blanc (noir en thème clair), sans suivre la couleur d'accentuation de Windows
             return t;
         }
 
         public SD.Color Foreground { get { return Light ? SD.Color.FromArgb(26, 26, 26) : SD.Color.White; } }
-        public SD.Color Critical { get { return Light ? SD.Color.FromArgb(196, 43, 28) : SD.Color.FromArgb(255, 153, 164); } }
+        public SD.Color Critical { get { return Light ? SD.Color.FromArgb(200, 100, 0) : SD.Color.FromArgb(255, 178, 102); } }   // orange doux
 
         public static string Hex(SD.Color c) { return "#" + c.A.ToString("X2") + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2"); }
 
@@ -1226,7 +1457,7 @@ namespace DualSenseBattery
             }
             SD.Color c = b.Low ? th.Critical : th.Foreground;
             if (style == 1) return NumberIcon(size, b.Percent, c);
-            if (style == 2) return RingIcon(size, b, c, th.Foreground);
+            if (style == 2) return RingIcon(size, b, c);
             return Glyph(BatteryGlyph(b.Level, b.Charging), BatteryGlyph(0, false), size, size, c);
         }
 
@@ -1300,7 +1531,17 @@ namespace DualSenseBattery
             using (SD.SolidBrush br = new SD.SolidBrush(c)) g.FillPolygon(br, p);
         }
 
-        static SD.Bitmap RingIcon(int size, Battery b, SD.Color c, SD.Color fg)
+        public const string Headphone = "";
+
+        // Icône du casque : la même que celle de la manette (casque grisé quand il est éteint)
+        public static SD.Bitmap HeadsetTrayBitmap(int size, Battery b, Theme th, int style)
+        {
+            if (b == null) return Glyph(Headphone, null, size, size, SD.Color.FromArgb(120, th.Foreground));
+            return TrayBitmap(size, Link.Wireless, b, th, style);   // même rendu que la manette
+        }
+
+        // Anneau épais, sans rien au centre (éclair pendant la charge), identique pour la manette et le casque
+        static SD.Bitmap RingIcon(int size, Battery b, SD.Color c)
         {
             SD.Bitmap bmp = new SD.Bitmap(size, size, SDI.PixelFormat.Format32bppArgb);
             using (SD.Graphics g = SD.Graphics.FromImage(bmp))
@@ -1308,21 +1549,21 @@ namespace DualSenseBattery
                 g.Clear(SD.Color.Transparent);
                 g.SmoothingMode = SD2.SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = SD2.PixelOffsetMode.HighQuality;
-                float t = Math.Max(2f, (float)Math.Round(size / 8f * 2f) / 2f);   // 16 → 2, 20 → 2,5, 24 → 3, 32 → 4
+                float t = Math.Max(2.5f, (float)Math.Round(size / 6f * 2f) / 2f);   // 16 → 2,5, 20 → 3,5, 24 → 4, 32 → 5,5
                 float inset = t / 2f + 0.5f;
                 SD.RectangleF r = new SD.RectangleF(inset, inset, size - 2 * inset, size - 2 * inset);
-                using (SD.Pen track = new SD.Pen(SD.Color.FromArgb(70, fg), t))
+                using (SD.Pen track = new SD.Pen(SD.Color.FromArgb(60, c), t))
                 using (SD.Pen arc = new SD.Pen(c, t))
                 {
                     arc.StartCap = arc.EndCap = SD2.LineCap.Round;
                     g.DrawEllipse(track, r);
-                    float sweep = 360f * Math.Max(0.04f, b.Level / 10f);
+                    float sweep = 360f * Math.Max(0.04f, (float)b.Fill);
                     if (sweep >= 359.9f) g.DrawEllipse(arc, r); else g.DrawArc(arc, r, -90, sweep);
                 }
                 if (b.Charging)
                 {
                     float inner = size - 2 * (inset + t / 2f);
-                    FillBolt(g, c, size / 2f, size / 2f, inner * 0.56f);
+                    FillBolt(g, c, size / 2f, size / 2f, inner * 0.62f);
                 }
             }
             return bmp;
@@ -1336,9 +1577,10 @@ namespace DualSenseBattery
             {
                 g.SmoothingMode = SD2.SmoothingMode.AntiAlias;
                 g.Clear(SD.Color.Transparent);
+                g.PixelOffsetMode = SD2.PixelOffsetMode.HighQuality;
                 float r = size * 0.22f, s = size - 1;
                 using (SD2.GraphicsPath p = new SD2.GraphicsPath())
-                using (SD2.LinearGradientBrush br = new SD2.LinearGradientBrush(new SD.PointF(0, 0), new SD.PointF(0, size), SD.Color.FromArgb(0, 120, 212), SD.Color.FromArgb(0, 90, 170)))
+                using (SD2.LinearGradientBrush br = new SD2.LinearGradientBrush(new SD.PointF(0, 0), new SD.PointF(0, size), SD.Color.FromArgb(58, 58, 58), SD.Color.FromArgb(30, 30, 30)))
                 {
                     p.AddArc(0, 0, 2 * r, 2 * r, 180, 90);
                     p.AddArc(s - 2 * r, 0, 2 * r, 2 * r, 270, 90);
@@ -1347,8 +1589,43 @@ namespace DualSenseBattery
                     p.CloseFigure();
                     g.FillPath(br, p);
                 }
-                using (SD.Bitmap glyph = Glyph(Controller, null, size, size * 0.62f, SD.Color.White))
-                    g.DrawImage(glyph, 0, 0);
+                // anneau blanc aux trois quarts, comme les icônes de la barre des tâches
+                float t = Math.Max(2f, size * 0.12f), m = size * 0.22f;
+                SD.RectangleF rc = new SD.RectangleF(m, m, size - 2 * m, size - 2 * m);
+                using (SD.Pen track = new SD.Pen(SD.Color.FromArgb(70, 255, 255, 255), t)) g.DrawEllipse(track, rc);
+                using (SD.Pen arc = new SD.Pen(SD.Color.White, t))
+                {
+                    arc.StartCap = arc.EndCap = SD2.LineCap.Round;
+                    g.DrawArc(arc, rc, -90, 270);
+                }
+            }
+            return bmp;
+        }
+
+        // Image des notifications : anneau au niveau de la batterie avec le pourcentage au centre
+        public static SD.Bitmap NotifyRing(int size, int percent, bool low, bool light)
+        {
+            SD.Color fg = light ? SD.Color.FromArgb(26, 26, 26) : SD.Color.White;
+            SD.Color c = low ? (light ? SD.Color.FromArgb(200, 100, 0) : SD.Color.FromArgb(255, 178, 102)) : fg;
+            SD.Bitmap bmp = new SD.Bitmap(size, size, SDI.PixelFormat.Format32bppArgb);
+            using (SD.Graphics g = SD.Graphics.FromImage(bmp))
+            using (SD.Font f = new SD.Font("Segoe UI Semibold", size * 0.24f, SD.GraphicsUnit.Pixel))
+            using (SD.SolidBrush tb = new SD.SolidBrush(fg))
+            using (SD.StringFormat sf = new SD.StringFormat { Alignment = SD.StringAlignment.Center, LineAlignment = SD.StringAlignment.Center })
+            {
+                g.Clear(SD.Color.Transparent);
+                g.SmoothingMode = SD2.SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = SD2.PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = SD.Text.TextRenderingHint.AntiAliasGridFit;
+                float t = size * 0.085f, m = t / 2 + size * 0.04f;
+                SD.RectangleF rc = new SD.RectangleF(m, m, size - 2 * m, size - 2 * m);
+                using (SD.Pen track = new SD.Pen(SD.Color.FromArgb(50, fg), t)) g.DrawEllipse(track, rc);
+                using (SD.Pen arc = new SD.Pen(c, t))
+                {
+                    arc.StartCap = arc.EndCap = SD2.LineCap.Round;
+                    if (percent >= 100) g.DrawEllipse(arc, rc); else g.DrawArc(arc, rc, -90, 360f * Math.Max(0.03f, percent / 100f));
+                }
+                g.DrawString(percent + "%", f, tb, new SD.RectangleF(0, size * 0.01f, size, size), sf);
             }
             return bmp;
         }
@@ -1415,7 +1692,8 @@ namespace DualSenseBattery
         {
             try
             {
-                string png = Path.Combine(Log.Dir, "icone.png");
+                string png = Path.Combine(Log.Dir, "icone2.png");   // nouveau nom : Windows garde l'ancienne image en cache
+                try { File.Delete(Path.Combine(Log.Dir, "icone.png")); } catch { }
                 using (SD.Bitmap b = Art.AppIcon(64)) b.Save(png, SDI.ImageFormat.Png);
                 using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\AppUserModelId\" + Aumid))
                 {
@@ -1435,7 +1713,8 @@ namespace DualSenseBattery
             catch (Exception e) { Log.Write("Effacement des notifications : " + e.Message); }
         }
 
-        // percent >= 0 : ajoute une barre de niveau sous le texte
+        // percent >= 0 : anneau du niveau à gauche et « 44 % · état » sous le titre
+        // (pas de barre de progression : Windows la colore avec la couleur d'accentuation)
         public static bool Show(string title, string body, bool urgent, int percent, string progressStatus)
         {
             if (!_ready) return false;
@@ -1443,16 +1722,34 @@ namespace DualSenseBattery
             catch (Exception e) { Log.Write("Échec de la notification : " + e.Message); return false; }
         }
 
+        // Une image par niveau et par thème (Windows met les images en cache selon leur adresse)
+        static string RingImage(int percent, bool low)
+        {
+            try
+            {
+                bool light = Theme.Current().Light;
+                string dir = Path.Combine(Log.Dir, "notifications");
+                Directory.CreateDirectory(dir);
+                string png = Path.Combine(dir, "anneau-" + percent + (low ? "-faible" : "") + (light ? "-clair" : "-sombre") + ".png");
+                if (!File.Exists(png)) using (SD.Bitmap b = Art.NotifyRing(96, percent, low, light)) b.Save(png, SDI.ImageFormat.Png);
+                return png;
+            }
+            catch (Exception e) { Log.Write("Image de notification : " + e.Message); return null; }
+        }
+
         static void ShowCore(string title, string body, bool urgent, int percent, string progressStatus)
         {
             StringBuilder x = new StringBuilder();
             x.Append("<toast").Append(urgent ? " scenario='urgent'" : "").Append("><visual><binding template='ToastGeneric'>");
             x.Append("<text>").Append(SecurityElement.Escape(title)).Append("</text>");
-            if (!string.IsNullOrEmpty(body)) x.Append("<text>").Append(SecurityElement.Escape(body)).Append("</text>");
             if (percent >= 0)
-                x.Append("<progress value='").Append((percent / 100.0).ToString("0.00", CultureInfo.InvariantCulture))
-                 .Append("' valueStringOverride='").Append(percent).Append(Fmt.Pct)
-                 .Append("' status='").Append(SecurityElement.Escape(progressStatus ?? "")).Append("'/>");
+            {
+                string line = percent + Fmt.Pct + (string.IsNullOrEmpty(progressStatus) ? "" : " · " + progressStatus);
+                x.Append("<text>").Append(SecurityElement.Escape(line)).Append("</text>");
+                string img = RingImage(percent, urgent);
+                if (img != null) x.Append("<image placement='appLogoOverride' src='").Append(SecurityElement.Escape(new Uri(img).AbsoluteUri)).Append("'/>");
+            }
+            if (!string.IsNullOrEmpty(body)) x.Append("<text>").Append(SecurityElement.Escape(body)).Append("</text>");
             x.Append("</binding></visual></toast>");
             global::Windows.Data.Xml.Dom.XmlDocument doc = new global::Windows.Data.Xml.Dom.XmlDocument();
             doc.LoadXml(x.ToString());
@@ -1564,12 +1861,14 @@ namespace DualSenseBattery
         public bool PoweringOff;
         public int LastPercent = -1;
         public DateTime LastSeen;
+        public bool Headset;            // casque SteelSeries (pas d'identification ni d'extinction)
     }
 
     sealed class View
     {
         public List<PadView> Pads = new List<PadView>();
         public int Connected;
+        public bool HasHeadset;
         public int AutoOff, Lightbar, TrayStyle;
         public bool GameOverlay, HideWhenOff, StartWithWindows;
     }
@@ -1626,7 +1925,7 @@ namespace DualSenseBattery
         readonly WC.Canvas _chart;
         readonly WM.Brush _accent, _critical, _tp, _ts, _tt, _stroke, _div, _tip;
         List<Sample> _samples = new List<Sample>();
-        bool _live, _first = true, _editing;
+        bool _live, _first = true, _editing, _wasEditing;
         WS.Rectangle _cross;
         WC.Border _tipBox;
         WC.TextBlock _tipText;
@@ -1660,15 +1959,39 @@ namespace DualSenseBattery
 
             _power.Click += delegate { if (PowerClicked != null) PowerClicked(Key); };
             _identify.Click += delegate { if (IdentifyClicked != null) IdentifyClicked(Key); };
-            _rename.Click += delegate { BeginRename(); };
+            // crayon : ouvre le champ, ou l'annule s'il est déjà ouvert
+            _rename.PreviewMouseLeftButtonDown += delegate { _wasEditing = _editing; };
+            _rename.Click += delegate
+            {
+                if (_wasEditing) EndRename(false); else BeginRename();
+                _wasEditing = false;
+            };
             _nameBox.KeyDown += delegate (object s, W.Input.KeyEventArgs e)
             {
                 if (e.Key == W.Input.Key.Enter) { EndRename(true); e.Handled = true; }
                 else if (e.Key == W.Input.Key.Escape) { EndRename(false); e.Handled = true; }
             };
-            _nameBox.LostKeyboardFocus += delegate { if (_editing) EndRename(true); };
+            _nameBox.LostKeyboardFocus += delegate { if (_editing) EndRename(false); };   // seule Entrée enregistre
             _chart.MouseMove += delegate (object s, W.Input.MouseEventArgs e) { Hover(e.GetPosition(_chart).X); };
             _chart.MouseLeave += delegate { HideHover(); };
+        }
+
+        // Clic dans le panneau : annule le renommage sauf si le clic est dans le champ ou sur le crayon (géré par Click)
+        public void ClickedAt(W.DependencyObject src)
+        {
+            if (!_editing || src == null) return;
+            if (IsInside(src, _nameBox) || IsInside(src, _rename)) return;
+            EndRename(false);
+        }
+
+        static bool IsInside(W.DependencyObject d, W.DependencyObject parent)
+        {
+            while (d != null)
+            {
+                if (d == parent) return true;
+                d = d is WM.Visual || d is WM.Media3D.Visual3D ? WM.VisualTreeHelper.GetParent(d) : W.LogicalTreeHelper.GetParent(d);
+            }
+            return false;
         }
 
         void BeginRename()
@@ -1701,12 +2024,12 @@ namespace DualSenseBattery
             _sub2.Visibility = W.Visibility.Collapsed;
 
             Battery b = on ? v.Battery : null;
-            string via = v.Mode == Link.Bluetooth ? "Bluetooth" : "USB";
+            string via = v.Mode == Link.Bluetooth ? "Bluetooth" : (v.Mode == Link.Wireless ? L.T("Sans fil", "Wireless") : "USB");
             if (b != null)
             {
                 _pct.Text = b.Percent + Fmt.Pct;
                 _pct.Foreground = _tp;
-                _ring.Set(Math.Max(0.03, b.Level / 10.0), b.Low ? _critical : _accent, _first);
+                _ring.Set(Math.Max(0.03, b.Fill), b.Low ? _critical : _accent, _first);
                 if (b.Status == 0)
                 {
                     if (v.RemainingMinutes >= 0) { _sub2.Text = Fmt.Short(v.RemainingMinutes); _sub2.Visibility = W.Visibility.Visible; }
@@ -1734,21 +2057,18 @@ namespace DualSenseBattery
                 _pct.Text = v.LastPercent >= 0 ? v.LastPercent + Fmt.Pct : "–";
                 _pct.Foreground = _ts;
                 _ring.Set(v.LastPercent >= 0 ? v.LastPercent / 100.0 : 0, _tt, _first);
-                _sub.Text = L.T("Éteinte", "Off") + (v.LastSeen > DateTime.MinValue ? " · " + Fmt.Ago(v.LastSeen) : "");
+                _sub.Text = (v.Headset ? L.T("Éteint", "Off") : L.T("Éteinte", "Off")) + (v.LastSeen > DateTime.MinValue ? " · " + Fmt.Ago(v.LastSeen) : "");
             }
             _first = false;
 
-            _identify.Visibility = on ? W.Visibility.Visible : W.Visibility.Collapsed;
+            _identify.Visibility = on && !v.Headset ? W.Visibility.Visible : W.Visibility.Collapsed;
             _power.Visibility = v.Mode == Link.Bluetooth ? W.Visibility.Visible : W.Visibility.Collapsed;
             _power.IsEnabled = !v.PoweringOff;
             _power.ToolTip = v.PoweringOff ? L.T("Extinction…", "Turning off…") : L.T("Éteindre", "Turn off");
 
             _live = on;
             _samples = v.History ?? new List<Sample>();
-            bool any = false;
-            foreach (Sample s in _samples) if (s.P >= 0) any = true;
-            _graph.Visibility = any ? W.Visibility.Visible : W.Visibility.Collapsed;
-            if (any) DrawChart();
+            _graph.Visibility = W.Visibility.Collapsed;   // graphique retiré : carte plus sobre
         }
 
         double X(DateTime t)
@@ -1961,7 +2281,7 @@ namespace DualSenseBattery
     <StackPanel x:Name='MainPage'>
       <Grid Margin='20,12,10,10'>
         <StackPanel Orientation='Horizontal' VerticalAlignment='Center'>
-          <TextBlock Text='[[Manettes|Controllers]]' FontWeight='SemiBold'/>
+          <TextBlock x:Name='Heading' Text='[[Manettes|Controllers]]' FontWeight='SemiBold'/>
           <TextBlock x:Name='Count' Foreground='$TS$' FontSize='12' Margin='8,1,0,0' VerticalAlignment='Center'/>
         </StackPanel>
         <Button x:Name='Gear' Style='{StaticResource Icon}' HorizontalAlignment='Right' ToolTip='[[Réglages|Settings]]'>
@@ -2021,7 +2341,7 @@ namespace DualSenseBattery
       <Grid Margin='20,10,20,14'>
         <StackPanel VerticalAlignment='Center' Margin='0,0,60,0'>
           <TextBlock Text='[[Masquer l&apos;icône|Hide the icon]]'/>
-          <TextBlock Text='[[Quand aucune manette n&apos;est allumée (le raccourci « Manette PS5 » du menu Démarrer rouvre ce panneau)|When no controller is on (the “DualSense Battery” Start menu shortcut reopens this panel)]]' FontSize='12' Foreground='$TS$' TextWrapping='Wrap'/>
+          <TextBlock Text='[[Quand l&apos;appareil est éteint (le raccourci « Manette PS5 » du menu Démarrer rouvre ce panneau)|When the device is off (the “DualSense Battery” Start menu shortcut reopens this panel)]]' FontSize='12' Foreground='$TS$' TextWrapping='Wrap'/>
         </StackPanel>
         <ToggleButton x:Name='Hide' Style='{StaticResource Switch}'/>
       </Grid>
@@ -2077,6 +2397,8 @@ namespace DualSenseBattery
             _mainPage = (W.FrameworkElement)_root.FindName("MainPage");
             _settingsPage = (W.FrameworkElement)_root.FindName("SettingsPage");
             _cards = (WC.StackPanel)_root.FindName("Cards");
+            // un clic ailleurs dans le panneau annule le renommage en cours
+            _root.PreviewMouseDown += delegate (object s, W.Input.MouseButtonEventArgs e) { foreach (PadCard c in _cardList) c.ClickedAt(e.OriginalSource as W.DependencyObject); };
             _count = (WC.TextBlock)_root.FindName("Count");
             _gear = (WC.Button)_root.FindName("Gear");
             _back = (WC.Button)_root.FindName("Back");
@@ -2155,7 +2477,12 @@ namespace DualSenseBattery
         public void SetView(View v)
         {
             _view = v;
-            _count.Text = v.Connected == 0 ? L.T("aucune connectée", "none connected") : v.Connected + (v.Connected > 1 ? L.T(" connectées", " connected") : L.T(" connectée", " connected"));
+            // « Manettes · 1 connectée », ou « Appareils · 2 connectés » dès qu'un casque est là
+            bool hs = v.HasHeadset;
+            ((WC.TextBlock)_root.FindName("Heading")).Text = hs ? L.T("Appareils", "Devices") : L.T("Manettes", "Controllers");
+            if (v.Connected == 0) _count.Text = hs ? L.T("aucun connecté", "none connected") : L.T("aucune connectée", "none connected");
+            else _count.Text = v.Connected + (hs ? (v.Connected > 1 ? L.T(" connectés", " connected") : L.T(" connecté", " connected"))
+                                                 : (v.Connected > 1 ? L.T(" connectées", " connected") : L.T(" connectée", " connected")));
 
             List<PadView> pads = v.Pads;
             if (pads.Count == 0) pads = new List<PadView> { new PadView { Key = "", Name = L.PadName, Mode = Link.None } };
@@ -2321,7 +2648,7 @@ namespace DualSenseBattery
         static readonly WM.Brush Track = Frozen(WM.Color.FromArgb(64, 255, 255, 255));
         static readonly WM.Brush Glass = Frozen(WM.Color.FromArgb(232, 38, 38, 44));
         static readonly WM.Brush Edge = Frozen(WM.Color.FromArgb(72, 255, 255, 255));
-        static readonly WM.Color LowColor = WM.Color.FromRgb(255, 107, 107);
+        static readonly WM.Color LowColor = WM.Color.FromRgb(255, 178, 102);
         const double Shadow = 20, Gap = 16;   // marge laissée pour l'ombre ; distance au bord de l'écran
 
         readonly WC.StackPanel _rings;
@@ -2389,13 +2716,8 @@ namespace DualSenseBattery
 
         public bool Closing_ { get { return _closing; } }
 
-        // Même dégradé que la barre lumineuse « Selon la batterie », éclairci pour ressortir sur fond sombre
-        static WM.Color RingColor(Battery b)
-        {
-            if (b.Low) return LowColor;
-            byte[] c = Output.ColorFor(3, b);
-            return WM.Color.FromRgb((byte)(c[0] + (255 - c[0]) * 0.3), (byte)(c[1] + (255 - c[1]) * 0.3), (byte)(c[2] + (255 - c[2]) * 0.3));
-        }
+        // Blanc, orange doux quand la batterie est faible
+        static WM.Color RingColor(Battery b) { return b.Low ? LowColor : WM.Colors.White; }
 
         public void ShowPads(List<PadView> pads, string headline)
         {
@@ -2415,6 +2737,7 @@ namespace DualSenseBattery
                 if (b != null && b.Status == 1)
                     sub = new WC.TextBlock { Text = "", FontFamily = new WM.FontFamily(Art.IconFont), FontSize = 10 };
                 else if (b != null && b.Status == 2) sub = new WC.TextBlock { Text = L.T("pleine", "full") };
+                else if (b != null && p.Headset) sub = new WC.TextBlock { Text = Art.Headphone, FontFamily = new WM.FontFamily(Art.IconFont), FontSize = 11 };
                 else if (b != null && p.RemainingMinutes >= 0) sub = new WC.TextBlock { Text = Fmt.Short(p.RemainingMinutes) };
                 if (sub != null)
                 {
@@ -2424,7 +2747,7 @@ namespace DualSenseBattery
                     sub.Margin = new W.Thickness(0, -1, 0, 0);
                     ring.Center.Children.Add(sub);
                 }
-                if (b != null) ring.Set(Math.Max(0.03, b.Level / 10.0), Frozen(RingColor(b)), true);
+                if (b != null) ring.Set(Math.Max(0.03, b.Fill), Frozen(RingColor(b)), true);
                 _rings.Children.Add(ring);
             }
             _alertText.Text = headline ?? "";
@@ -2484,13 +2807,22 @@ namespace DualSenseBattery
     {
         readonly WT.Dispatcher _ui = WT.Dispatcher.CurrentDispatcher;
         readonly WF.NotifyIcon _tray = new WF.NotifyIcon();
+        readonly WF.NotifyIcon _trayHs = new WF.NotifyIcon();   // icône du casque
         readonly DeviceWatcher _watcher;
         readonly WT.DispatcherTimer _poll, _debounce, _idle, _trim;
         readonly List<Ctl> _ctls = new List<Ctl>();
 
         bool _busy, _pending;
-        IntPtr _hIcon = IntPtr.Zero;
+        IntPtr _hIcon = IntPtr.Zero, _hIconHs = IntPtr.Zero;
         Flyout _flyout;
+
+        // casque SteelSeries
+        Headset _hs;                 // dongle branché (null sinon)
+        HeadsetReader _hsReader;
+        HeadsetState _hsState;
+        bool _hsGreet = true, _hsFired15, _hsFired5, _hsAnchorCharging;
+        DateTime? _hsAnchorAt;
+        int _hsAnchorPct;
         Overlay _overlay;
         DateTime _flyoutClosedAt = DateTime.MinValue;
 
@@ -2502,7 +2834,12 @@ namespace DualSenseBattery
             Settings.InitStartup();
             _tray.MouseUp += delegate (object s, WF.MouseEventArgs e)
             {
-                if (e.Button == WF.MouseButtons.Left) ToggleFlyout(TrayIconRect());
+                if (e.Button == WF.MouseButtons.Left) ToggleFlyout(TrayIconRect(_tray));
+                else if (e.Button == WF.MouseButtons.Right) ShowTrayMenu();
+            };
+            _trayHs.MouseUp += delegate (object s, WF.MouseEventArgs e)
+            {
+                if (e.Button == WF.MouseButtons.Left) ToggleFlyout(TrayIconRect(_trayHs));
                 else if (e.Button == WF.MouseButtons.Right) ShowTrayMenu();
             };
             UpdateTray();
@@ -2550,13 +2887,19 @@ namespace DualSenseBattery
             ThreadPool.QueueUserWorkItem(delegate
             {
                 List<Pad> pads = null;
+                Headset hs = null;
+                bool hsOk = false;
                 try { pads = DualSense.FindAll(); }
                 catch (Exception e) { Log.Write("Recherche des manettes : " + e.Message); }
+                try { hs = Arctis.Find(); hsOk = true; }
+                catch (Exception e) { Log.Write("Recherche du casque : " + e.Message); }
                 _ui.BeginInvoke(new Action(delegate
                 {
                     _busy = false;
                     try { if (pads != null) OnPads(pads); }
                     catch (Exception e) { Log.Write("Erreur : " + e); }
+                    try { if (hsOk) OnHeadsetDevice(hs); }
+                    catch (Exception e) { Log.Write("Erreur (casque) : " + e); }
                     if (_pending) { _pending = false; Refresh(); }
                 }));
             });
@@ -2602,6 +2945,104 @@ namespace DualSenseBattery
                 }
             }
             if (changed) UpdateUi();
+        }
+
+        // ---- casque ----
+        void OnHeadsetDevice(Headset h)
+        {
+            if (h == null)
+            {
+                if (_hs == null) return;
+                Log.Write(_hs.Model + " : dongle débranché");
+                StopHeadset();
+                _hs = null;
+                UpdateUi();
+                return;
+            }
+            bool alive = _hsReader != null && !(_hsReader.Dead && (DateTime.UtcNow - _hsReader.StartedUtc).TotalSeconds > 20);
+            if (_hs != null && _hs.Path == h.Path && alive) return;
+            StopHeadset();
+            _hs = h;
+            HeadsetReader r = new HeadsetReader(h);
+            _hsReader = r;
+            r.Changed = delegate (HeadsetState s) { _ui.BeginInvoke(new Action(delegate { if (_hsReader == r) OnHeadsetState(s); })); };
+            r.Stopped = delegate { _ui.BeginInvoke(new Action(delegate { if (_hsReader == r) Kick(); })); };
+            r.Start();
+            UpdateUi();
+        }
+
+        void StopHeadset()
+        {
+            if (_hsReader != null) _hsReader.Stop();
+            _hsReader = null;
+            if (_hs != null && _hsState != null && _hsState.Online) History.Gap(_hs.Key);
+            _hsState = null;
+            _hsAnchorAt = null;
+            _hsGreet = true;
+        }
+
+        string HeadsetName() { return _hs == null ? "" : (Known.Nickname(_hs.Key) ?? _hs.Model); }
+
+        Battery HeadsetBattery()
+        {
+            if (_hs == null || _hsState == null || !_hsState.Online) return null;
+            return Battery.FromPercent(_hsState.Percent, _hsState.Charging ? (_hsState.Percent >= 100 ? 2 : 1) : 0);
+        }
+
+        void OnHeadsetState(HeadsetState s)
+        {
+            HeadsetState prev = _hsState;
+            _hsState = s;
+            string name = HeadsetName();
+            if (!s.Online)
+            {
+                if (prev != null && prev.Online) { History.Gap(_hs.Key); Log.Write(name + " éteint"); }
+                _hsGreet = true;
+                _hsAnchorAt = null;
+                UpdateUi();
+                return;
+            }
+
+            Battery b = HeadsetBattery();
+            Known.Seen(_hs.Key, s.Percent);
+            History.Add(_hs.Key, s.Percent, s.Charging);
+            if (_hsGreet)
+            {
+                _hsGreet = false;
+                Log.Write(name + " : " + s.Percent + " % (" + b.Describe() + ")");
+                Notify(name + L.T(" connecté", " connected"), null, false, s.Percent, L.T("Sans fil · ", "Wireless · ") + b.Describe());
+                _hsFired15 = s.Percent <= 15; _hsFired5 = s.Percent <= 5;   // pas d'alerte pour un seuil déjà dépassé
+            }
+            else if (s.Charging) { _hsFired15 = _hsFired5 = false; }
+            else if (s.Percent <= 5 && !_hsFired5)
+            {
+                Notify(name + L.T(" : batterie très faible", ": battery very low"), L.T("Il va bientôt s'éteindre. Branche-le pour le recharger.", "It will turn off soon. Plug it in to recharge."), true, s.Percent, L.T("Sur batterie", "On battery"));
+                if (Settings.GameOverlay) ShowOverlay(L.T("Casque : batterie très faible", "Headset: battery very low"));
+                _hsFired5 = _hsFired15 = true;
+            }
+            else if (s.Percent <= 15 && !_hsFired15)
+            {
+                Notify(name + L.T(" : batterie faible", ": battery low"), L.T("Pense à le recharger.", "Time to charge it."), true, s.Percent, StatusLine(b));
+                if (Settings.GameOverlay) ShowOverlay(L.T("Casque : batterie faible", "Headset: battery low"));
+                _hsFired15 = true;
+            }
+
+            // apprentissage : minutes par pourcent, mesurées sur au moins 5 % dans le même sens
+            if (_hsAnchorAt == null || _hsAnchorCharging != s.Charging || prev == null || !prev.Online)
+            {
+                _hsAnchorAt = DateTime.UtcNow; _hsAnchorPct = s.Percent; _hsAnchorCharging = s.Charging;
+            }
+            else
+            {
+                int diff = s.Charging ? s.Percent - _hsAnchorPct : _hsAnchorPct - s.Percent;
+                if (diff >= 5)
+                {
+                    Settings.LearnHeadset(s.Charging, (DateTime.UtcNow - _hsAnchorAt.Value).TotalMinutes / diff);
+                    _hsAnchorAt = DateTime.UtcNow; _hsAnchorPct = s.Percent;
+                }
+                else if (diff < -2) { _hsAnchorAt = DateTime.UtcNow; _hsAnchorPct = s.Percent; }
+            }
+            UpdateUi();
         }
 
         int FreeNumber()
@@ -2707,14 +3148,15 @@ namespace DualSenseBattery
         {
             minutes = -1;
             if (b == null || b.Status != 0) return null;
-            double steps = b.Level >= 10 ? 10 : b.Level + 0.5;
-            minutes = steps * Settings.MinutesPerStep;
+            if (b.Exact >= 0) minutes = Math.Max(1, b.Exact) * Settings.HeadsetMinutesPerPercent;
+            else minutes = (b.Level >= 10 ? 10 : b.Level + 0.5) * Settings.MinutesPerStep;
             return L.T("environ " + Fmt.Duration(minutes) + " restantes", "about " + Fmt.Duration(minutes) + " left");
         }
 
         static string ChargeRemaining(Battery b)
         {
             if (b == null || b.Status != 1) return null;
+            if (b.Exact >= 0) return "~" + Fmt.Duration(Math.Max(1, 100 - b.Exact) * Settings.HeadsetChargeMinutesPerPercent);
             double steps = Math.Max(0.5, 10 - b.Level - 0.5);
             return "~" + Fmt.Duration(steps * Settings.ChargeMinutesPerStep);
         }
@@ -2729,6 +3171,7 @@ namespace DualSenseBattery
         // ---- arrêt ----
         void CheckIdle()
         {
+            if (_hs != null && _hsState != null && _hsState.Online) History.Add(_hs.Key, _hsState.Percent, _hsState.Charging);
             foreach (Ctl c in _ctls.ToArray())
             {
                 if (c.Battery != null) History.Add(c.Key, c.Battery.Percent, c.Battery.Charging);   // un point toutes les 10 min
@@ -2770,11 +3213,15 @@ namespace DualSenseBattery
             if (_flyout != null) _flyout.Close();
             if (_overlay != null) _overlay.Close();
             foreach (Ctl c in _ctls) { c.Reader.Stop(); Output.SetPulse(c.Pad, false); History.Gap(c.Key); }
+            StopHeadset();
             SystemEvents.UserPreferenceChanged -= OnPrefChanged;
             _watcher.Dispose();
             _tray.Visible = false;
             _tray.Dispose();
+            _trayHs.Visible = false;
+            _trayHs.Dispose();
             if (_hIcon != IntPtr.Zero) Native.DestroyIcon(_hIcon);
+            if (_hIconHs != IntPtr.Zero) Native.DestroyIcon(_hIconHs);
             Log.Write("Arrêt");
             _ui.InvokeShutdown();
         }
@@ -2798,7 +3245,7 @@ namespace DualSenseBattery
 
         void ShowOverlay(string headline)
         {
-            if (_ctls.Count == 0) return;
+            if (_ctls.Count == 0 && HeadsetBattery() == null) return;
             if (_overlay == null || _overlay.Closing_)
             {
                 if (_overlay != null) _overlay.Close();
@@ -2829,7 +3276,7 @@ namespace DualSenseBattery
         {
             View v = new View
             {
-                Connected = _ctls.Count,
+                Connected = _ctls.Count + (HeadsetBattery() != null ? 1 : 0),
                 AutoOff = Settings.AutoOffMinutes,
                 Lightbar = Settings.Lightbar,
                 TrayStyle = Settings.TrayStyle,
@@ -2848,11 +3295,35 @@ namespace DualSenseBattery
                     History = History.Get(c.Key), PoweringOff = c.PoweringOff
                 });
             }
+            List<KnownPad> known = Known.All();
+            // casque : affiché tant que son dongle est branché (en gris quand il est éteint)
+            if (_hs != null)
+            {
+                Battery hb = HeadsetBattery();
+                PadView hv = new PadView { Key = _hs.Key, Name = HeadsetName(), Headset = true, History = History.Get(_hs.Key) };
+                if (hb != null)
+                {
+                    double hm;
+                    hv.Mode = Link.Wireless;
+                    hv.Battery = hb;
+                    hv.Remaining = Remaining(hb, out hm);
+                    hv.RemainingMinutes = hm;
+                    hv.ChargeRemaining = ChargeRemaining(hb);
+                }
+                else
+                {
+                    hv.Mode = Link.None;
+                    foreach (KnownPad k in known) if (k.Key == _hs.Key) { hv.LastPercent = k.LastPercent; hv.LastSeen = k.LastSeen; }
+                    if (hv.LastPercent < 0 && _hsState != null) hv.LastPercent = _hsState.Percent;
+                }
+                v.Pads.Add(hv);
+                v.HasHeadset = true;
+            }
             // manettes connues, éteintes depuis moins de 7 jours
-            foreach (KnownPad k in Known.All())
+            foreach (KnownPad k in known)
             {
                 if (v.Pads.Count >= 4) break;
-                if (Find(k.Key) != null || (DateTime.Now - k.LastSeen).TotalDays > 7) continue;
+                if (k.Key.StartsWith("ARCTIS-") || Find(k.Key) != null || (DateTime.Now - k.LastSeen).TotalDays > 7) continue;
                 v.Pads.Add(new PadView
                 {
                     Key = k.Key, Name = k.Nickname ?? L.PadName, Mode = Link.None,
@@ -2899,7 +3370,25 @@ namespace DualSenseBattery
             if (old != IntPtr.Zero) Native.DestroyIcon(old);
             _tray.Text = tip;
 
-            bool visible = _ctls.Count > 0 || !Settings.HideWhenOff || _flyout != null;
+            // casque : sa propre icône, visible quand il est allumé (ou toujours si l'option « Masquer » est coupée)
+            Battery hb = HeadsetBattery();
+            bool hsVisible = _hs != null && (hb != null || !Settings.HideWhenOff);
+            if (hsVisible)
+            {
+                IntPtr oldHs = _hIconHs;
+                using (SD.Bitmap bmp = Art.HeadsetTrayBitmap(size, hb, Theme.Current(), Settings.TrayStyle))
+                {
+                    _hIconHs = bmp.GetHicon();
+                    _trayHs.Icon = SD.Icon.FromHandle(_hIconHs);
+                }
+                if (oldHs != IntPtr.Zero) Native.DestroyIcon(oldHs);
+                string t = HeadsetName() + L.Colon + (hb == null ? L.T("éteint", "off") : hb.Percent + Fmt.Pct + " · " + hb.Describe());
+                _trayHs.Text = t.Length > 63 ? t.Substring(0, 63) : t;
+            }
+            if (_trayHs.Visible != hsVisible) _trayHs.Visible = hsVisible;
+
+            // l'icône de la manette reste visible pendant que le panneau est ouvert, sauf si celle du casque sert déjà d'ancre
+            bool visible = _ctls.Count > 0 || !Settings.HideWhenOff || (_flyout != null && !hsVisible);
             if (_tray.Visible != visible) _tray.Visible = visible;
         }
 
@@ -2952,9 +3441,10 @@ namespace DualSenseBattery
         public void ShowFromShortcut()
         {
             if (_flyout != null) { _flyout.Activate(); return; }
-            _tray.Visible = true;
+            WF.NotifyIcon anchor = _trayHs.Visible ? _trayHs : _tray;
+            anchor.Visible = true;
             WT.DispatcherTimer t = new WT.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
-            t.Tick += delegate { t.Stop(); _flyoutClosedAt = DateTime.MinValue; ToggleFlyout(TrayIconRect()); };
+            t.Tick += delegate { t.Stop(); _flyoutClosedAt = DateTime.MinValue; ToggleFlyout(TrayIconRect(anchor)); };
             t.Start();
         }
 
@@ -2963,7 +3453,7 @@ namespace DualSenseBattery
             if (_flyout != null) _flyout.Close();
             SD.Point p = WF.Cursor.Position;
             bool hide = Settings.HideWhenOff;
-            string[] items = { L.T("Masquer l'icône quand la manette est éteinte", "Hide the icon when the controller is off"), L.T("Paramètres Bluetooth", "Bluetooth settings"), null, L.T("Quitter", "Quit") };
+            string[] items = { L.T("Masquer les icônes des appareils éteints", "Hide icons of devices that are off"), L.T("Paramètres Bluetooth", "Bluetooth settings"), null, L.T("Quitter", "Quit") };
             int i = NativeMenu.Show(_watcher.Handle, p.X, p.Y, items, -1, new[] { hide, false, false, false }, Theme.Current().Light, true, false);
             if (i == 0) { Settings.HideWhenOff = !hide; UpdateTray(); }
             else if (i == 1) OpenBluetoothSettings();
@@ -2976,17 +3466,17 @@ namespace DualSenseBattery
             catch (Exception e) { Log.Write("Paramètres Bluetooth : " + e.Message); }
         }
 
-        SD.Rectangle TrayIconRect()
+        SD.Rectangle TrayIconRect(WF.NotifyIcon icon)
         {
             try
             {
-                if (!_tray.Visible) return SD.Rectangle.Empty;
+                if (!icon.Visible) return SD.Rectangle.Empty;
                 FieldInfo fid = typeof(WF.NotifyIcon).GetField("id", BindingFlags.NonPublic | BindingFlags.Instance);
                 FieldInfo fwin = typeof(WF.NotifyIcon).GetField("window", BindingFlags.NonPublic | BindingFlags.Instance);
                 Native.NOTIFYICONIDENTIFIER nid = new Native.NOTIFYICONIDENTIFIER();
                 nid.cbSize = (uint)Marshal.SizeOf(nid);
-                nid.hWnd = ((WF.NativeWindow)fwin.GetValue(_tray)).Handle;
-                nid.uID = (uint)(int)fid.GetValue(_tray);
+                nid.hWnd = ((WF.NativeWindow)fwin.GetValue(icon)).Handle;
+                nid.uID = (uint)(int)fid.GetValue(icon);
                 Native.RECT r;
                 if (Native.Shell_NotifyIconGetRect(ref nid, out r) == 0 && r.Right > r.Left)
                     return SD.Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
@@ -3073,10 +3563,10 @@ namespace DualSenseBattery
             string scen = a.Length > 1 ? a[1] : "bt", outp = a.Length > 2 ? a[2] : "demo.png";
             Theme th = Theme.Current();
             if (a.Length > 3) th.Light = a[3] == "clair";
-            // DSB_DEMO=1 : captures pour le README (bleu Windows par défaut, fond neutre plein écran derrière)
+            th.Accent = th.Foreground;
+            // DSB_DEMO=1 : captures pour le README (fond neutre plein écran derrière)
             if (Environment.GetEnvironmentVariable("DSB_DEMO") == "1")
             {
-                th.Accent = th.Light ? SD.Color.FromArgb(0, 95, 184) : SD.Color.FromArgb(76, 194, 255);
                 W.Window wall = new W.Window
                 {
                     WindowStyle = W.WindowStyle.None, ResizeMode = W.ResizeMode.NoResize, ShowInTaskbar = false, Topmost = true, ShowActivated = false,
@@ -3088,7 +3578,16 @@ namespace DualSenseBattery
             }
 
             if (scen == "ico") { Art.WriteIco(outp); return; }
-            if (scen == "icones") { DumpIcons(outp, th, a.Length > 3 && a[3] == "complet"); return; }
+            if (scen == "notif")   // vraie notification à l'écran, pour vérifier son rendu
+            {
+                Toasts.Init();
+                Toasts.Show("Arctis Nova 7 Gen 2" + L.T(" : batterie faible", ": battery low"), L.T("Pense à le recharger.", "Time to charge it."), true, 12, L.T("Sur batterie · environ 6 h restantes", "On battery · about 6h left"));
+                Thread.Sleep(1500);
+                Toasts.Show(L.PadName + L.T(" connectée", " connected"), null, false, 70, "Bluetooth · " + L.T("sur batterie", "on battery"));
+                Thread.Sleep(4000);
+                return;
+            }
+            if (scen == "icones") { DumpIcons(outp, th, a[a.Length - 1]); return; }
             if (scen == "toast")
             {
                 Toasts.Init();
@@ -3097,7 +3596,7 @@ namespace DualSenseBattery
                 return;
             }
 
-            View v = new View { Connected = 1, AutoOff = 15, Lightbar = 3, TrayStyle = 0, GameOverlay = true, HideWhenOff = true, StartWithWindows = true };
+            View v = new View { Connected = 1, AutoOff = 15, Lightbar = 3, TrayStyle = 2, GameOverlay = true, HideWhenOff = true, StartWithWindows = true };
             PadView p1 = new PadView { Key = "A", Name = L.PadName, Mode = Link.Bluetooth, Battery = new Battery { Level = 7, Status = 0 }, Remaining = null, RemainingMinutes = 210, History = FakeHistory(true) };
             PadView off = new PadView { Key = "C", Name = L.T("Manette de Tom", "Tom's controller"), Mode = Link.None, LastPercent = 40, LastSeen = DateTime.Now.AddHours(-2), History = FakeHistory(false) };
             if (scen == "charge") { p1.Mode = Link.Usb; p1.Battery = new Battery { Level = 4, Status = 1 }; p1.Remaining = null; p1.RemainingMinutes = -1; p1.ChargeRemaining = "~1 h 50"; }
@@ -3105,6 +3604,7 @@ namespace DualSenseBattery
             if (scen == "aucune") { v.Connected = 0; off.Name = L.PadName; v.Pads.Add(off); }
             else if (scen == "deux") { p1.Name = L.T("Ma manette", "My controller"); v.Connected = 2; v.Pads.Add(p1); v.Pads.Add(new PadView { Key = "B", Name = L.Numbered(2), Mode = Link.Bluetooth, Battery = new Battery { Level = 3, Status = 0 }, Remaining = "environ 1 h 45 restantes", RemainingMinutes = 105, History = FakeHistory(true) }); }
             else if (scen == "eteinte") { v.Pads.Add(p1); v.Pads.Add(off); }
+            else if (scen == "casque") { v.Connected = 2; v.HasHeadset = true; v.Pads.Add(p1); v.Pads.Add(DemoHeadset()); }
             else v.Pads.Add(p1);
 
             if (scen == "overlay")
@@ -3113,13 +3613,14 @@ namespace DualSenseBattery
                 W.Window bg = new W.Window
                 {
                     WindowStyle = W.WindowStyle.None, ResizeMode = W.ResizeMode.NoResize, ShowInTaskbar = false, Topmost = true, ShowActivated = false,
-                    Width = 420, Height = 300, Left = W.SystemParameters.PrimaryScreenWidth - 420, Top = 0,
+                    Width = 420, Height = 640, Left = W.SystemParameters.PrimaryScreenWidth - 420, Top = 0,
                     Background = th.Light ? (WM.Brush)new WM.LinearGradientBrush(WM.Color.FromRgb(214, 226, 240), WM.Color.FromRgb(246, 240, 228), 45)
                                           : new WM.LinearGradientBrush(WM.Color.FromRgb(58, 20, 26), WM.Color.FromRgb(8, 8, 14), 45)
                 };
                 bg.Show();
                 Overlay o = new Overlay(th);
                 v.Pads.Add(new PadView { Key = "B", Name = L.Numbered(2), Mode = Link.Bluetooth, Battery = new Battery { Level = 1, Status = 0 }, RemainingMinutes = 45 });
+                v.Pads.Add(DemoHeadset());
                 o.ShowPads(v.Pads, a.Length > 4 ? L.T("Batterie faible", "Battery low") : null);
                 WT.DispatcherTimer t1 = new WT.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1000) };
                 t1.Tick += delegate { t1.Stop(); Capture(new WI.WindowInteropHelper(o).Handle, outp, 40); WT.Dispatcher.CurrentDispatcher.InvokeShutdown(); };
@@ -3151,6 +3652,15 @@ namespace DualSenseBattery
         }
 
         // Une journée type : décharge en jeu, une recharge, une déconnexion
+        static PadView DemoHeadset()
+        {
+            Battery b = Battery.FromPercent(83, 0);
+            List<Sample> h = new List<Sample>();
+            DateTime t0 = DateTime.Now.AddHours(-20);
+            for (int i = 0; i <= 40; i++) h.Add(new Sample { T = t0.AddMinutes(i * 30), P = 100 - i * 17 / 40 });
+            return new PadView { Key = "ARCTIS-227E", Name = "Arctis Nova 7 Gen 2", Headset = true, Mode = Link.Wireless, Battery = b, RemainingMinutes = 83 * 32, History = h };
+        }
+
         static List<Sample> FakeHistory(bool live)
         {
             List<Sample> l = new List<Sample>();
@@ -3182,15 +3692,21 @@ namespace DualSenseBattery
 
         // Planche de contrôle des icônes : chaque état agrandi (pixels visibles), puis en vraie taille 16/20/24/32 px,
         // sur barre des tâches sombre puis claire. « complet » : tous les pourcentages du style « Pourcentage ».
-        static void DumpIcons(string path, Theme th, bool full)
+        static void DumpIcons(string path, Theme th, string mode)
         {
+            bool full = mode == "complet", hs = mode == "casque";
             List<KeyValuePair<int, Battery>> states = new List<KeyValuePair<int, Battery>>();
-            int[][] spec = full
+            int[][] spec = hs
+                ? new[] { new[] { 0, 83, 0 }, new[] { 0, 100, 2 }, new[] { 0, 40, 1 }, new[] { 0, 9, 0 }, new[] { 0, -1, 0 },
+                          new[] { 1, 83, 0 }, new[] { 1, 100, 2 }, new[] { 1, 40, 1 }, new[] { 1, 9, 0 },
+                          new[] { 2, 83, 0 }, new[] { 2, 100, 2 }, new[] { 2, 40, 1 }, new[] { 2, 9, 0 } }
+                : full
                 ? new[] { new[] { 1, 0, 0 }, new[] { 1, 1, 0 }, new[] { 1, 2, 0 }, new[] { 1, 3, 0 }, new[] { 1, 4, 0 }, new[] { 1, 5, 0 }, new[] { 1, 6, 0 }, new[] { 1, 7, 0 }, new[] { 1, 8, 0 }, new[] { 1, 9, 0 }, new[] { 1, 10, 0 }, new[] { 1, 4, 1 } }
                 : new[] { new[] { 0, 7, 0 }, new[] { 0, 10, 2 }, new[] { 0, 4, 1 }, new[] { 0, 1, 0 },
                           new[] { 1, 7, 0 }, new[] { 1, 10, 2 }, new[] { 1, 4, 1 }, new[] { 1, 1, 0 },
                           new[] { 2, 7, 0 }, new[] { 2, 10, 2 }, new[] { 2, 4, 1 }, new[] { 2, 1, 0 } };
-            foreach (int[] x in spec) states.Add(new KeyValuePair<int, Battery>(x[0], new Battery { Level = x[1], Status = x[2] }));
+            foreach (int[] x in spec)
+                states.Add(new KeyValuePair<int, Battery>(x[0], hs ? (x[1] < 0 ? null : Battery.FromPercent(x[1], x[2])) : new Battery { Level = x[1], Status = x[2] }));
 
             int zoom = 5, z = 24, cell = z * zoom + 10, pad = 10;
             int[] sizes = { 16, 20, 24, 32 };
@@ -3209,12 +3725,12 @@ namespace DualSenseBattery
                     for (int n = 0; n < states.Count; n++)
                     {
                         int x = pad + n * cell;
-                        using (SD.Bitmap b = Art.TrayBitmap(z, Link.Bluetooth, states[n].Value, t, states[n].Key))
+                        using (SD.Bitmap b = hs ? Art.HeadsetTrayBitmap(z, states[n].Value, t, states[n].Key) : Art.TrayBitmap(z, Link.Bluetooth, states[n].Value, t, states[n].Key))
                             g.DrawImage(b, new SD.Rectangle(x, y0 + pad, z * zoom, z * zoom));
                         int y = y0 + pad + z * zoom + pad;
                         foreach (int s in sizes)
                         {
-                            using (SD.Bitmap b = Art.TrayBitmap(s, Link.Bluetooth, states[n].Value, t, states[n].Key))
+                            using (SD.Bitmap b = hs ? Art.HeadsetTrayBitmap(s, states[n].Value, t, states[n].Key) : Art.TrayBitmap(s, Link.Bluetooth, states[n].Value, t, states[n].Key))
                                 g.DrawImageUnscaled(b, x + (z * zoom - s) / 2, y + (32 - s) / 2);
                             y += 32 + 6;
                         }
